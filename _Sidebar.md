@@ -16,8 +16,12 @@
 - [[Feature-Geographic-Focus]]
 - [[Feature-Revisit]]
 - [[Feature-Discover]]
+- [[Feature-Contribute]]
 - [[Feature-Article-Guide]]
 - [[Feature-Trends]]
+- [[Feature-Stats-and-Feedback]]
+- [[Feature-Live-Alerts]]
+- [[Feature-Events]]
 
 **Maintenance**
 - [[Known-Issues-and-Limitations]]

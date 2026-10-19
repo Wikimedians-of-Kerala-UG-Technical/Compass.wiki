@@ -2,27 +2,41 @@
 
 ## Prerequisites
 
-- **Python 3.8+**
-- **Node.js 18+** (Vite 8 requires a modern Node)
-- An internet connection — everything is fetched live from Wikimedia APIs
+- **Python 3.11+**
+- **Node.js 20+**
+- An internet connection: everything is fetched live from Wikimedia APIs
 
-No database, no API keys, no accounts, no `.env` file.
-
----
+No accounts or API keys are needed.
 
 ## Run it
 
-### Backend — Flask on `:5000`
+### Backend (Flask on `:5000`)
 
 ```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt      # backend deps + pytest + ruff
 cd backend
-pip install -r requirements.txt
 python app.py
 ```
 
-Dependencies are just `flask`, `flask-cors`, `requests`. Runs with `debug=True` and `threaded=True` — threading matters, since several endpoints use thread pools for parallel API calls.
+Dependencies are pinned in `backend/requirements.txt`: `flask`, `flask-cors`, `requests`, `beautifulsoup4`, `gunicorn`.
 
-### Frontend — Vite on `:5173`
+| Env var | Default | Meaning |
+|---|---|---|
+| `FLASK_DEBUG` | off | `1` for the auto-reloader and debugger |
+| `COMPASS_HOST` / `COMPASS_PORT` | `127.0.0.1` / `5000` | Bind address for `python app.py` |
+| `COMPASS_CORS_ORIGINS` | the Vite dev and preview servers | Comma-separated allowed origins; `*` for a public read-only API |
+| `COMPASS_CACHE_PATH` | `backend/.cache/compass.sqlite3` | Disk cache shared by restarts and workers. Empty = memory only. Delete the file to start cold |
+| `COMPASS_DB_PATH` | `backend/.data/compass.db` | Compass's own data: task feedback. Back this one up |
+| `COMPASS_RATE_LIMIT` | `120/minute` | Per-client limit on `/api/*` (per worker). `0` turns it off |
+| `COMPASS_TRUST_PROXY` | off | `1` behind a reverse proxy, so the rate limit sees real client addresses |
+| `COMPASS_USER_AGENT` | `Compass/2.0 (repo URL)` | Add a contact address when you deploy ([User-Agent policy](https://meta.wikimedia.org/wiki/User-Agent_policy)) |
+| `COMPASS_STATIC_DIR` | unset | A built `frontend/dist`; the backend then serves the app too, with deep links |
+| `COMPASS_LOG_LEVEL` | `INFO` | Python log level |
+| `SEMANTIC_SCHOLAR_API_KEY` | unset | Enables Semantic Scholar in Sources |
+| `GOOGLE_BOOKS_API_KEY` | unset | Enables Google Books in Sources (the shared anonymous quota is always used up) |
+
+### Frontend (Vite on `:5173`)
 
 ```bash
 cd frontend
@@ -30,89 +44,74 @@ npm install
 npm run dev
 ```
 
-Then open **http://localhost:5173** and enter any public Wikipedia username (try `ranjithsiji` or `Jimbo_Wales`).
+Open **http://localhost:5173** and enter any username, e.g. `Ranjithsiji` (Malayalam), `Hog Farm` (English), or `Ravidreams` (Tamil). Every screen has a URL (`/u/Ranjithsiji/tasks?wiki=mlwiki`), so you can refresh or share a link. To point the frontend at another backend, set `VITE_API_BASE`; an empty value means the same origin.
 
-> Start the backend first. The frontend hardcodes `API_BASE = 'http://127.0.0.1:5000'` in `src/api.js`.
-
----
-
-## What to expect on first load
-
-Load times vary a lot by endpoint — this is normal, not a bug:
-
-| Stage | Typical wait | Why |
-|---|---|---|
-| Profile | seconds → a minute | Pages through up to 20,000 contributions |
-| Trends | ~1s | Five parallel fetches |
-| Tasks (pass 1) | seconds | ~12–20 sequential searches |
-| Revisit | ~1s | Two batched category lookups |
-| Discover | slow | Category expansion + Wikidata sitelinks |
-| Geo | **a minute or more** | Serial Wikidata hierarchy walk with rate-limit sleeps |
-
-The dashboard appears as soon as the profile resolves; everything else fills in progressively. Tasks appear personalized by topic first, then re-rank once geo resolves.
-
----
-
-## Verifying it works
-
-Hit the API directly:
+## Tests and lint
 
 ```bash
-curl "http://127.0.0.1:5000/api/profile/ranjithsiji"
-curl "http://127.0.0.1:5000/api/tasks?topics=india,culture,history&editTypes=references,linking&geo=Kerala"
-curl "http://127.0.0.1:5000/api/geo/ranjithsiji"
+pytest                       # backend, offline: network calls fail the test
+ruff check .
+cd frontend && npm test      # store, router sync and i18n key coverage
 ```
 
-**Sanity check:** the `/api/tasks` response should contain articles matching the topics you passed. If you see generic `science` / `biography` / `technology` results, `topics` didn't reach the backend — see [[Known-Issues-and-Limitations]].
+CI (`.github/workflows/ci.yml`) runs all three plus `npm run build` on every PR. `probe-apis.yml` runs `eval/probe_apis.py` nightly, so an upstream API change shows up as a failed run.
 
----
+## What to expect
+
+| Stage | Typical time |
+|---|---|
+| Profile | 10–30 s (then cached for 6 h) |
+| Tasks, Revisit, Geo, Trends | 5–40 s each, in parallel |
+| Discover, Commons & Wikidata | 5–25 s, after Geo |
+| Stats | 2–5 s, when the Stats view is opened |
+
+The dashboard appears as soon as the profile is ready. Tasks first appear from topics and categories, and "near you" tasks are added once Geo resolves. Editors who visit often can be pre-warmed: `python backend/warm.py Ranjithsiji "Netha Hussain"` (run it from cron every few hours).
+
+## Check it works
+
+```bash
+curl "http://127.0.0.1:5000/api/health"
+curl "http://127.0.0.1:5000/api/profile/Ranjithsiji"          # homeWiki: mlwiki, topics: Films…
+curl "http://127.0.0.1:5000/api/tasks/Ranjithsiji"            # Malayalam articles needing work
+curl "http://127.0.0.1:5000/api/article/Tuberculosis/guide"   # dated dead links, no false "short section"
+python eval/probe_apis.py                                     # every external API still answers
+```
 
 ## Troubleshooting
 
-### Tasks come back empty or half-filled
-
-Almost always Wikimedia rate limiting. Both MediaWiki helpers now retry on HTTP 429 with `Retry-After` backoff, but sustained hammering (rapid refreshes, load tests) can still exhaust retries. Wait a minute and retry.
-
-Historically this was the most confusing failure mode in the app, because throttling was silently swallowed and looked identical to "no results found."
-
-### Port 5173 already in use
-
-Vite will pick the next free port and print it. Either use that URL or stop the other process.
-
-### CORS errors in the console
-
-The backend isn't running, or isn't on `:5000`. `flask-cors` is enabled with permissive defaults, so genuine CORS misconfiguration is unlikely.
-
-### A user returns 404
-
-`{"error": "No edits found for \"x\"."}` means exactly that. Usernames are case-sensitive and need underscores for spaces (`Jimbo_Wales`).
-
----
+- **A user returns 404:** either no Wikimedia account has that name, or the account has no Wikipedia edits Compass can read (the message says where its edits are). Spaces and underscores both work, and the first letter is capitalised for you, but the rest is case-sensitive (`Doc James`, not `doc james`); when only the capitalisation is wrong, the error suggests the right name.
+- **A user returns 403:** the editor opted out by creating `User:<name>/Compass-opt-out` on Meta.
+- **`partial: true`:** a sub-source failed, usually from rate limiting. Wait a minute and refresh.
+- **HTTP 429 from Compass:** you hit `COMPASS_RATE_LIMIT`. Raise it, or set `0` for local testing.
+- **A 500 with an error id:** the full traceback is in the server log under that id.
+- **Slow first load for a very active editor:** expected. The profile is cached afterwards.
 
 ## Load testing
 
-`locustfile.py` at the repo root drives the article endpoints. **Set `STRESS_TEST=1` before running it** — that makes `article_service` return canned fixtures with simulated latency instead of calling Wikipedia, which protects the project's IP from being blocked.
+`locustfile.py` drives the Guide endpoint with random titles. Start the backend with `STRESS_TEST=1` so the Guide returns canned data instead of calling Wikimedia:
 
 ```bash
-STRESS_TEST=1 python backend/app.py     # separate terminal
-locust -f locustfile.py
+STRESS_TEST=1 COMPASS_RATE_LIMIT=0 python backend/app.py
+locust -f locustfile.py --host http://127.0.0.1:5000
 ```
 
----
+## Production
 
-## Production notes
-
-Nothing here is production-ready as-is:
-
-- `app.py` runs Flask's dev server with `debug=True`. Use a real WSGI server.
-- `API_BASE` is hardcoded in `src/api.js` and needs to become an environment variable.
-- `flask-cors` is fully open.
-- The `User-Agent` strings in `http_client.py` and `article_service.py` contain placeholder contact URLs. [Wikimedia's API etiquette](https://www.mediawiki.org/wiki/API:Etiquette) expects a real contact address — fix these before running at any volume.
-- `lru_cache` on article analysis is per-process and never invalidated.
-
-## Building for production
+**Docker** (API and app in one image, data in a volume):
 
 ```bash
-cd frontend
-npm run build      # outputs to frontend/dist
+docker build -t compass .
+docker run -p 8000:8000 -v compass-data:/data -e COMPASS_USER_AGENT="Compass/2.1 (https://…; you@example.org)" compass
 ```
+
+**Without Docker:** `npm run build` in `frontend/`, then from `backend/`:
+
+```bash
+COMPASS_STATIC_DIR=../frontend/dist gunicorn -c gunicorn.conf.py wsgi:app
+```
+
+`gunicorn.conf.py` uses threaded workers (2 × 32 threads by default; `COMPASS_WORKERS`, `COMPASS_THREADS`, `COMPASS_TIMEOUT`, `PORT`). Threads matter because requests mostly wait on Wikimedia, and each open live-alerts tab holds one thread. A `Procfile` is included for buildpack hosts such as Toolforge's build service.
+
+- Set `COMPASS_USER_AGENT` with a contact address, and `COMPASS_CORS_ORIGINS` to the site's own origin.
+- Behind nginx or another proxy, set `COMPASS_TRUST_PROXY=1` and turn off response buffering for `/api/alerts/` (the app already sends `X-Accel-Buffering: no`).
+- Workers share the SQLite cache and data files; each also keeps its own memory cache and rate-limit counters.
